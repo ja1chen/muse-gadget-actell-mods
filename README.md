@@ -52,6 +52,8 @@ Optional [Waveshare 2.16 controls](bridge/extensions/waveshare-216-controls/READ
 
 ## Protocols and references
 
+Optional [LCD progress protection](docs/lcd-progress.md) replaces the 2.16 display completion busy wait with a yielding wait and captures a bounded first-stall trace independently of the UI. Stage it with `python3 bridge/tools/stage-lcd-progress.py local/build/sdk-copy` after preparing the pinned SDK. It preserves DMA buffer ownership; the initial SPI stall cause and long-duration hardware behavior still require device validation.
+
 - [Muse Gadget SDK changes](docs/muse-sdk-changes.md): a brief index of SDK adaptations by category, with links to details.
 - [Muse Gadget SDK extensions](docs/muse-sdk-extensions.md): a brief index of added capabilities, with links to details.
 - [Gadget V2](docs/protocol/gadget-v2.md) / [Host V1](docs/protocol/v1.md)

@@ -1,0 +1,275 @@
+--- a/esp32/components/muse/boards/muse_lcd_bands.c
++++ b/esp32/components/muse/boards/muse_lcd_bands.c
+@@ -28,6 +28,12 @@
+ #include "freertos/task.h"
+ 
+ #include "muse_mem.h"
++#include "sdkconfig.h"
++
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++#include "esp_private/spi_share_hw_ctrl.h"
++#include "hal/spi_ll.h"
++#endif
+ 
+ typedef struct {
+     const uint8_t *data;   /* NULL: run s_call instead */
+@@ -49,11 +55,143 @@
+ static int s_chunks_out;                 /* of the band being sent */
+ static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+ 
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++/* Keep the original DMA ownership rules. A timeout is diagnostic only: LVGL's
++ * wait callback clears flushing on return, even if the hardware is still busy. */
++static SemaphoreHandle_t s_flush_done;
++static bool s_flush_pending;
++enum { LCD_IDLE, LCD_BUFFER, LCD_COPY, LCD_DRAW, LCD_COLOR, LCD_CONTROL };
++enum { LCD_QUEUED, LCD_BEGIN, LCD_WAIT_BUFFER, LCD_COPIED, LCD_SUBMIT,
++       LCD_RETURN, LCD_DONE, LCD_CALL, LCD_CALL_DONE, LCD_REJECT };
++#define LCD_TRACE_COUNT 16
++#define LCD_STALL_MS 2000
++typedef struct {
++    TickType_t tick;
++    uint32_t submitted, returned, completed;
++    int chunks, error;
++    uint8_t event, phase, core;
++} lcd_trace_t;
++typedef struct {
++    TickType_t progress;
++    uint32_t submitted, returned, completed, bands;
++    int phase, init_core, send_core, isr_core, error;
++    unsigned next, count;
++    lcd_trace_t trace[LCD_TRACE_COUNT];
++} lcd_progress_t;
++static lcd_progress_t s_progress = { .isr_core = -1, .send_core = -1 };
++/* Preserve the first incident until reboot, including its preceding events. */
++static struct {
++    lcd_progress_t progress;
++    TickType_t tick;
++    int chunks, pending, free_buffers, queued, owner, bg, busy;
++    uint32_t irq_raw, irq_enabled;
++    bool valid;
++} s_frozen;
++
++/* Caller holds s_lock. No allocation, IO, or driver operations in the ISR. */
++static void IRAM_ATTR trace_locked(int event, TickType_t tick, int core)
++{
++    s_progress.progress = tick;
++    s_progress.trace[s_progress.next] = (lcd_trace_t) {
++        .tick = tick, .submitted = s_progress.submitted,
++        .returned = s_progress.returned, .completed = s_progress.completed,
++        .chunks = s_chunks_out, .error = s_progress.error,
++        .event = event, .phase = s_progress.phase, .core = core,
++    };
++    s_progress.next = (s_progress.next + 1) % LCD_TRACE_COUNT;
++    if (s_progress.count < LCD_TRACE_COUNT) s_progress.count++;
++}
++
++static void trace_stage(int phase, int event, int error)
++{
++    portENTER_CRITICAL_SAFE(&s_lock);
++    s_progress.phase = phase;
++    s_progress.error = error;
++    s_progress.send_core = xPortGetCoreID();
++    if (event == LCD_SUBMIT) s_progress.submitted++;
++    if (event == LCD_RETURN) s_progress.returned++;
++    trace_locked(event, xTaskGetTickCount(), xPortGetCoreID());
++    portEXIT_CRITICAL_SAFE(&s_lock);
++}
++
++static void wait_for_band(lv_display_t *disp)
++{
++    (void)disp;
++    for (;;) {
++        portENTER_CRITICAL_SAFE(&s_lock);
++        bool pending = s_flush_pending;
++        portEXIT_CRITICAL_SAFE(&s_lock);
++        if (!pending) return;
++        /* Recheck the predicate after waking: stale notifications are harmless.
++         * The bounded wait also tolerates a lost notification, never a lost DMA. */
++        xSemaphoreTake(s_flush_done, pdMS_TO_TICKS(100));
++    }
++}
++
++static bool capture_stall(TickType_t now)
++{
++    portENTER_CRITICAL_SAFE(&s_lock);
++    bool stalled = (s_flush_pending || s_progress.phase == LCD_CONTROL) &&
++                   (TickType_t)(now - s_progress.progress) >= pdMS_TO_TICKS(LCD_STALL_MS);
++    if (stalled && !s_frozen.valid) {
++        s_frozen.progress = s_progress;
++        s_frozen.tick = now;
++        s_frozen.chunks = s_chunks_out;
++        s_frozen.pending = s_flush_pending;
++        s_frozen.valid = true;
++    } else {
++        stalled = false;
++    }
++    portEXIT_CRITICAL_SAFE(&s_lock);
++    return stalled;
++}
++
++static void observe_display(void *arg)
++{
++    (void)arg;
++    for (;;) {
++        vTaskDelay(pdMS_TO_TICKS(500));
++        if (!capture_stall(xTaskGetTickCount())) continue;
++        /* Read-only, approximate samples after the progress snapshot. No bus
++         * acquire, register writes, forced flush, task deletion, or reset. */
++        s_frozen.free_buffers = uxSemaphoreGetCount(s_chunk_free);
++        s_frozen.queued = uxQueueMessagesWaiting(s_bands);
++        spi_bus_lock_handle_t bus = spi_bus_lock_get_by_id(SPI2_HOST);
++        s_frozen.owner = bus ? spi_bus_lock_get_dev_id(spi_bus_lock_get_acquiring_dev(bus)) : -1;
++        s_frozen.bg = bus ? spi_bus_lock_bg_req_exist(bus) : -1;
++        spi_dev_t *hw = SPI_LL_GET_HW(SPI2_HOST);
++        s_frozen.busy = !spi_ll_usr_is_done(hw);
++        s_frozen.irq_raw = hw->dma_int_raw.val;
++        s_frozen.irq_enabled = hw->dma_int_ena.val;
++        const lcd_progress_t *p = &s_frozen.progress;
++        ESP_LOGW("link.display", "stall phase=%d age_ms=%lu chunks=%d pending=%d free=%d queued=%d "
++                 "submitted=%lu returned=%lu done=%lu bands=%lu cores=%d/%d/%d owner=%d bg=%d busy=%d "
++                 "irq_raw=%lu irq_enabled=%lu error=%d",
++                 p->phase, (unsigned long)((TickType_t)(s_frozen.tick - p->progress) * portTICK_PERIOD_MS),
++                 s_frozen.chunks, s_frozen.pending, s_frozen.free_buffers, s_frozen.queued,
++                 (unsigned long)p->submitted, (unsigned long)p->returned, (unsigned long)p->completed,
++                 (unsigned long)p->bands, p->init_core, p->send_core, p->isr_core,
++                 s_frozen.owner, s_frozen.bg, s_frozen.busy,
++                 (unsigned long)s_frozen.irq_raw, (unsigned long)s_frozen.irq_enabled, p->error);
++        for (unsigned i = 0; i < p->count; i++) {
++            const lcd_trace_t *t = &p->trace[(p->next + LCD_TRACE_COUNT - p->count + i) % LCD_TRACE_COUNT];
++            ESP_LOGW("link.display", "trace tick=%lu event=%u phase=%u core=%u submitted=%lu "
++                     "returned=%lu done=%lu chunks=%d error=%d", (unsigned long)t->tick,
++                     t->event, t->phase, t->core, (unsigned long)t->submitted,
++                     (unsigned long)t->returned, (unsigned long)t->completed, t->chunks, t->error);
++        }
++    }
++}
++#endif
++
+ /* A piece has gone, or failed to; true if it was the band's last. */
+ static bool IRAM_ATTR chunk_done(void)
+ {
+     portENTER_CRITICAL_SAFE(&s_lock);
+     bool last = s_chunks_out > 0 && --s_chunks_out == 0;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    if (last) s_flush_pending = false;
++#endif
+     portEXIT_CRITICAL_SAFE(&s_lock);
+     return last;
+ }
+@@ -65,7 +203,18 @@
+     (void)ctx;
+     BaseType_t woken = pdFALSE;
+     xSemaphoreGiveFromISR(s_chunk_free, &woken);
+-    bool yield = chunk_done() && esp_lv_adapter_display_notify_color_trans_done_from_isr(s_disp);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    portENTER_CRITICAL_SAFE(&s_lock);
++    s_progress.completed++;
++    s_progress.isr_core = xPortGetCoreID();
++    trace_locked(LCD_DONE, xTaskGetTickCountFromISR(), xPortGetCoreID());
++    portEXIT_CRITICAL_SAFE(&s_lock);
++#endif
++    bool last = chunk_done();
++    bool yield = last && esp_lv_adapter_display_notify_color_trans_done_from_isr(s_disp);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    if (last) xSemaphoreGiveFromISR(s_flush_done, &woken);
++#endif
+     return yield || woken == pdTRUE;
+ }
+ 
+@@ -76,7 +225,21 @@
+     (void)panel;
+     (void)ctx;
+     band_t b = { data, x1, y1, x2, y2 };
+-    return xQueueSend(s_bands, &b, 0) == pdTRUE ? ESP_OK : ESP_FAIL;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    portENTER_CRITICAL_SAFE(&s_lock);
++    s_flush_pending = true;
++    s_progress.bands++;
++    trace_locked(LCD_QUEUED, xTaskGetTickCount(), xPortGetCoreID());
++    portEXIT_CRITICAL_SAFE(&s_lock);
++#endif
++    if (xQueueSend(s_bands, &b, 0) == pdTRUE) return ESP_OK;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    portENTER_CRITICAL_SAFE(&s_lock);
++    s_flush_pending = false;
++    trace_locked(LCD_REJECT, xTaskGetTickCount(), xPortGetCoreID());
++    portEXIT_CRITICAL_SAFE(&s_lock);
++#endif
++    return ESP_FAIL;
+ }
+ 
+ /*
+@@ -92,7 +255,13 @@
+     for (;;) {
+         xQueueReceive(s_bands, &b, portMAX_DELAY);
+         if (!b.data) {
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++            trace_stage(LCD_CONTROL, LCD_CALL, ESP_OK);
++#endif
+             s_call(s_call_arg);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++            trace_stage(LCD_IDLE, LCD_CALL_DONE, ESP_OK);
++#endif
+             xSemaphoreGive(s_call_done);
+             continue;
+         }
+@@ -100,16 +269,34 @@
+         int rows = s_chunk_bytes / row & ~1;
+         /* LVGL sends no more until this band is done, so nothing is still
+          * counting down. */
++        portENTER_CRITICAL_SAFE(&s_lock);
+         s_chunks_out = (b.y2 - b.y1 + rows - 1) / rows;
++        portEXIT_CRITICAL_SAFE(&s_lock);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++        trace_stage(LCD_BUFFER, LCD_BEGIN, ESP_OK);
++#endif
+         for (int y = b.y1; y < b.y2; y += rows) {
+             int h = b.y2 - y < rows ? b.y2 - y : rows;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++            trace_stage(LCD_BUFFER, LCD_WAIT_BUFFER, ESP_OK);
++#endif
+             xSemaphoreTake(s_chunk_free, portMAX_DELAY);
+             memcpy(s_chunk[k], b.data + (size_t)(y - b.y1) * row, h * row);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++            trace_stage(LCD_COPY, LCD_COPIED, ESP_OK);
++            trace_stage(LCD_DRAW, LCD_SUBMIT, ESP_OK);
++#endif
+             esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, b.x1, y, b.x2, y + h, s_chunk[k]);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++            trace_stage(LCD_COLOR, LCD_RETURN, err);
++#endif
+             if (err != ESP_OK) {
+                 xSemaphoreGive(s_chunk_free);
+                 if (chunk_done()) {
+                     lv_display_flush_ready(s_disp);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++                    xSemaphoreGive(s_flush_done);
++#endif
+                 }
+             }
+             k ^= 1;
+@@ -121,6 +308,11 @@
+ {
+     s_panel = cfg.panel;
+     s_chunk_bytes = chunk_bytes;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    s_progress.init_core = xPortGetCoreID();
++    s_flush_done = xSemaphoreCreateBinary();
++    if (!s_flush_done) return NULL;
++#endif
+     if (xTaskGetCoreID(xTaskGetCurrentTaskHandle()) != MUSE_UI_CORE) {
+         ESP_LOGE(TAG, "not pinned to core %d: the panel's SPI interrupt can strand the send task", MUSE_UI_CORE);
+     }
+@@ -148,5 +340,11 @@
+     lv_display_set_color_format(s_disp, LV_COLOR_FORMAT_RGB565_SWAPPED);
+     const esp_lv_adapter_draw_bitmap_callbacks_t draw_cbs = { .custom_draw_bitmap = queue_band };
+     esp_lv_adapter_set_draw_bitmap_callbacks(s_disp, &draw_cbs, NULL);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_216
++    lv_display_set_flush_wait_cb(s_disp, wait_for_band);
++    if (xTaskCreatePinnedToCore(observe_display, "lcd_observe", 3072, NULL, 3, NULL, !MUSE_UI_CORE) != pdPASS) {
++        return NULL;
++    }
++#endif
+     return s_disp;
+ }

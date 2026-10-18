@@ -52,6 +52,8 @@ TTS 接口配置检查在 ESP-IDF Python 环境运行：`python3 bridge/tools/va
 
 ## 协议与资料
 
+可选 [LCD 进度保护](docs/lcd-progress.md) 将 2.16 的显示完成忙循环改为让出 CPU 的等待，并独立于 UI 保存有界的首次停滞记录。在固定 SDK 副本准备完成后，使用 `python3 bridge/tools/stage-lcd-progress.py local/build/sdk-copy` 暂存。它保留 DMA 缓冲归属；SPI 停滞的最初原因与长时运行仍需真机验证。
+
 - [Muse Gadget SDK 改动索引](docs/muse-sdk-changes.md)：按类别简述 SDK 适配，引用详细说明。
 - [Muse Gadget SDK 扩展功能索引](docs/muse-sdk-extensions.md)：按类别简述新增能力，引用详细说明。
 - [Gadget V2](docs/protocol/gadget-v2.md) / [主机 V1](docs/protocol/v1.md)
